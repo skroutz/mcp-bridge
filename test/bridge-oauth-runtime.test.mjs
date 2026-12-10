@@ -15,7 +15,7 @@ const { BridgeOAuthProvider } = await import("../index.js");
 const entrypoint = fileURLToPath(new URL("../index.js", import.meta.url));
 
 async function fixture(t) {
-  const state = { access: "old-access", refreshes: 0 };
+  const state = { access: "old-access", refreshes: 0, requests: [], sessions: 0, terminations: [] };
   const server = createServer(async (request, response) => {
     if (request.url === "/token") {
       let body = "";
@@ -34,14 +34,47 @@ async function fixture(t) {
       response.end();
       return;
     }
-    if (request.method === "GET" || request.method === "DELETE") {
-      response.writeHead(request.method === "GET" ? 405 : 204);
+    const sessionId = request.headers["mcp-session-id"];
+    if (request.method === "GET") {
+      if (state.oldSessionGet && sessionId === "fixture-session-1") {
+        await state.oldSessionGet.promise;
+        response.writeHead(404);
+      } else {
+        response.writeHead(405);
+      }
+      response.end();
+      return;
+    }
+    if (request.method === "DELETE") {
+      state.terminations.push(sessionId);
+      response.writeHead(204);
       response.end();
       return;
     }
     let body = "";
     for await (const chunk of request) body += chunk;
     const message = JSON.parse(body);
+    state.requests.push({
+      method: message.method,
+      sessionId,
+      protocolVersion: request.headers["mcp-protocol-version"]
+    });
+    if (sessionId && sessionId === state.expiredSession) {
+      if (state.expiryGate) {
+        state.expiredPosts++;
+        if (state.expiredPosts === 1) await state.expiryGate.promise;
+        else state.expiryGate.resolve();
+      }
+      response.writeHead(404, { "content-type": "application/json" });
+      response.end(JSON.stringify({
+        jsonrpc: "2.0", id: null, error: { code: -32001, message: "Session expired or does not exist" }
+      }));
+      return;
+    }
+    if (state.holdOldSessionCall && sessionId === "fixture-session-1" && message.method === "tools/list") {
+      state.holdOldSessionCall.resolve();
+      return;
+    }
     if (message.method === "server/discover" && request.headers["mcp-method"] !== "server/discover") {
       response.writeHead(400, { "content-type": "application/json" });
       response.end(JSON.stringify({
@@ -58,8 +91,20 @@ async function fixture(t) {
     response.setHeader("content-type", "application/json");
     let result = { tools: [] };
     if (message.method === "initialize") {
-      response.setHeader("mcp-session-id", "fixture-session");
+      if (state.rejectInitialize) {
+        state.rejectInitialize = false;
+        response.writeHead(503);
+        response.end();
+        return;
+      }
+      state.sessions++;
+      response.setHeader("mcp-session-id", `fixture-session-${state.sessions}`);
       result = { protocolVersion: message.params.protocolVersion, capabilities: { tools: {} }, serverInfo: { name: "fixture", version: "1" } };
+      if (state.sessions > 1) {
+        response.setHeader("content-type", "text/event-stream");
+        response.end(`data: ${JSON.stringify({ jsonrpc: "2.0", id: message.id, result })}\n\n`);
+        return;
+      }
     }
     response.end(JSON.stringify({ jsonrpc: "2.0", id: message.id, result }));
   });
@@ -136,6 +181,91 @@ for (const oauth of [true, false]) {
       await client.close();
     }
   });
+}
+
+test("stdio recovers a session after OAuth refresh and concurrent 404s", { timeout: 10_000 }, async (t) => {
+  const f = await fixture(t);
+  if (!f) return;
+  const client = await connectBridge(t, [...f.args, ...f.oauthArgs]);
+  // Ensure the initial notifications/initialized POST has been accepted.
+  await client.listTools();
+  f.state.access = undefined;
+  f.state.expiredSession = "fixture-session-1";
+  f.state.expiryGate = Promise.withResolvers();
+  f.state.expiredPosts = 0;
+  const options = { timeout: 4_000 };
+  const failed = await Promise.allSettled([
+    client.callTool({ name: "test-write", arguments: {} }, undefined, options),
+    client.listTools({}, options)
+  ]);
+  for (const result of failed) {
+    assert.equal(result.status, "rejected");
+    assert.match(result.reason.message, /session expired.*outcome is unknown/);
+  }
+  assert.equal(f.state.refreshes, 1);
+  assert.equal(f.state.sessions, 1);
+  assert.equal(f.state.expiredPosts, 2);
+
+  assert.deepEqual(await Promise.all([client.listTools({}, options), client.listTools({}, options)]), [
+    { tools: [] }, { tools: [] }
+  ]);
+  const initializations = f.state.requests.filter((request) => request.method === "initialize");
+  assert.equal(initializations.length, 2);
+  assert.ok(initializations.every((request) => request.sessionId === undefined && request.protocolVersion === undefined));
+  const { protocolVersion } = f.state.requests.find((request) => request.method === "notifications/initialized");
+  assert.ok(protocolVersion);
+  assert.deepEqual(f.state.requests.filter((request) => request.sessionId === "fixture-session-2"), [
+    { method: "notifications/initialized", sessionId: "fixture-session-2", protocolVersion },
+    { method: "tools/list", sessionId: "fixture-session-2", protocolVersion },
+    { method: "tools/list", sessionId: "fixture-session-2", protocolVersion }
+  ]);
+  assert.equal(f.state.requests.filter((request) => request.method === "tools/call").length, 1);
+  assert.equal(f.state.refreshes, 1);
+});
+
+test("stdio can try recovery again after a failed replacement handshake", { timeout: 10_000 }, async (t) => {
+  const f = await fixture(t);
+  if (!f) return;
+  const client = await connectBridge(t, [...f.args, "--bearer-token", "old-access"]);
+  const options = { timeout: 4_000 };
+  await client.listTools({}, options);
+
+  f.state.expiredSession = "fixture-session-1";
+  await assert.rejects(client.listTools({}, options), /session expired/);
+  f.state.rejectInitialize = true;
+  await assert.rejects(client.listTools({}, options), /Could not re-establish the remote MCP session/);
+  assert.deepEqual(await client.listTools({}, options), { tools: [] });
+  assert.equal(f.state.requests.filter((request) => request.method === "initialize").length, 3);
+});
+
+test("a session 404 on the SSE GET settles a pending call and preserves stdio", { timeout: 10_000 }, async (t) => {
+  const f = await fixture(t);
+  if (!f) return;
+  f.state.oldSessionGet = Promise.withResolvers();
+  f.state.holdOldSessionCall = Promise.withResolvers();
+  const client = await connectBridge(t, [...f.args, "--bearer-token", "old-access"]);
+  const options = { timeout: 4_000 };
+  const interrupted = assert.rejects(client.listTools({}, options), /session expired/);
+  await f.state.holdOldSessionCall.promise;
+  f.state.oldSessionGet.resolve();
+  await interrupted;
+
+  assert.deepEqual(await client.listTools({}, options), { tools: [] });
+  await client.close();
+  assert.deepEqual(f.state.terminations, ["fixture-session-2"]);
+});
+
+async function connectBridge(t, args) {
+  const transport = new StdioClientTransport({
+    command: process.execPath,
+    args,
+    env: { MCP_BRIDGE_TEST_MODE: "0" },
+    stderr: "pipe"
+  });
+  const client = new Client({ name: "fixture-client", version: "1" });
+  t.after(() => client.close());
+  await client.connect(transport, { timeout: 4_000 });
+  return client;
 }
 
 test("login-only entrypoint refreshes, verifies MCP, and exits", { timeout: 10_000 }, async (t) => {

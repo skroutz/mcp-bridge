@@ -11,6 +11,7 @@ import process from "node:process";
 import { spawn } from "node:child_process";
 import { Readable } from "node:stream";
 import { fileURLToPath } from "node:url";
+import { isDeepStrictEqual } from "node:util";
 
 const ENTRYPOINT = fileURLToPath(import.meta.url);
 const PACKAGE_ROOT = dirname(ENTRYPOINT);
@@ -93,10 +94,9 @@ const OAUTH_BROWSER_STABILIZATION_MS = 5_000;
 const STALE_CLIENT_OAUTH_ERRORS = new Set(["invalid_client", "unauthorized_client"]);
 
 let stdioTransport;
-let remoteTransport;
+let remoteSession;
 let oauthProvider;
 let oauthFlowCoordinator;
-let initializationBarrier;
 let closing = false;
 
 function log(level, message, extra = undefined) {
@@ -1883,35 +1883,28 @@ async function startBridge(config) {
   ]);
   oauthProvider = config.oauth ? new BridgeOAuthProvider(config) : undefined;
   oauthFlowCoordinator = oauthProvider ? new OAuthFlowCoordinator(oauthProvider) : undefined;
-  initializationBarrier = new McpInitializationBarrier();
   await clearOAuthSessionIfRequested(config, oauthProvider);
 
   stdioTransport = new StdioServerTransport(process.stdin, process.stdout, {
     maxBufferSize: config.maxBufferSize
   });
-  remoteTransport = new StreamableHTTPClientTransport(config.url, {
-    fetch: withMcpMethodHeader(oauthFlowCoordinator?.fetch ?? makeBridgeFetch(config) ?? fetch),
-    requestInit: {
-      headers: config.headers
-    }
-  });
+  const bridgeFetch = withMcpMethodHeader(oauthFlowCoordinator?.fetch ?? makeBridgeFetch(config) ?? fetch);
+  remoteSession = new RemoteMcpSession(
+    (sessionFetch) => new StreamableHTTPClientTransport(config.url, {
+      fetch: sessionFetch,
+      requestInit: { headers: config.headers }
+    }),
+    bridgeFetch,
+    config.timeoutMs ?? 30_000
+  );
 
-  stdioTransport.onmessage = async (message) => {
-    await forwardMessage("stdio->http", remoteTransport, message);
-  };
-  remoteTransport.onmessage = async (message) => {
-    captureProtocolVersion(remoteTransport, message);
-    await forwardMessage("http->stdio", stdioTransport, message);
-  };
-
+  stdioTransport.onmessage = (message) => remoteSession.forward(message);
   stdioTransport.onerror = (error) => log("error", "stdio transport error", errorMetadata(error));
-  remoteTransport.onerror = (error) => log("error", "remote transport error", errorMetadata(error));
   stdioTransport.onclose = () => requestShutdown(0, "stdio closed");
-  remoteTransport.onclose = () => requestShutdown(0, "remote transport closed");
 
   installShutdownHooks();
 
-  await remoteTransport.start();
+  await remoteSession.current.transport.start();
   await stdioTransport.start();
 
   log("info", "bridge started", {
@@ -1926,32 +1919,250 @@ async function startBridge(config) {
   });
 }
 
-async function forwardMessage(direction, targetTransport, message) {
-  if (closing) {
-    return;
+class RemoteMcpSession {
+  constructor(createTransport, bridgeFetch, recoveryTimeoutMs) {
+    this.createTransport = createTransport;
+    this.bridgeFetch = bridgeFetch;
+    this.recoveryTimeoutMs = recoveryTimeoutMs;
+    this.initializationBarrier = new McpInitializationBarrier();
+    this.queuedRequests = new Set();
+    this.sessionNumber = 0;
+    this.current = this.createSession();
   }
 
-  if (direction === "stdio->http") {
-    await initializationBarrier.forward(message, async () => {
-      await forwardMessageAttempt(direction, targetTransport, message);
+  createSession() {
+    const session = {
+      number: ++this.sessionNumber,
+      expired: false,
+      pendingRequests: new Set(),
+      serverRequests: new Map()
+    };
+    session.transport = this.createTransport(async (url, init) => {
+      init.signal?.throwIfAborted();
+      const response = await this.bridgeFetch(url, init);
+      if (response.status === 404 && init.method !== "DELETE" && new Headers(init.headers).has("mcp-session-id")) {
+        this.expire(session);
+      }
+      return response;
     });
-    return;
+    session.transport.onmessage = (message) => this.receive(session, message);
+    session.transport.onerror = (error) => {
+      if (!session.expired && !closing) log("error", "remote transport error", errorMetadata(error));
+    };
+    session.transport.onclose = () => {
+      if (session === this.current && !session.expired) return requestShutdown(0, "remote transport closed");
+    };
+    return session;
   }
 
-  await forwardMessageAttempt(direction, targetTransport, message);
+  expire(session) {
+    if (closing || session.expired) return;
+    session.expired = true;
+
+    if (session === this.replacement) {
+      session.recoveryFailure.reject(new Error("Replacement MCP session expired during initialization."));
+      return;
+    }
+
+    log("info", "remote MCP session expired");
+    for (const id of session.pendingRequests) {
+      this.sendRequestError(id, "Remote MCP session expired. The request outcome is unknown.");
+    }
+    session.pendingRequests.clear();
+    for (const requestId of session.serverRequests.keys()) {
+      this.sendToStdio({
+        jsonrpc: "2.0",
+        method: "notifications/cancelled",
+        params: { requestId, reason: "Remote MCP session expired." }
+      });
+    }
+    session.serverRequests.clear();
+    // Close the SDK transport to stop SSE reconnects with the rejected ID.
+    // The remote already rejected this session, so it needs no DELETE.
+    void session.transport.close();
+  }
+
+  async forward(message) {
+    if (closing) return;
+    try {
+      await this.initializationBarrier.forward(message, () => this.sendToRemote(message));
+    } catch (error) {
+      log("error", "failed to forward stdio->http", errorMetadata(error));
+      await requestShutdown(1, "forwarding failed: stdio->http");
+    }
+  }
+
+  async sendToRemote(message) {
+    if (closing) return;
+    if (message.method === "notifications/cancelled" && this.queuedRequests.delete(message.params?.requestId)) return;
+
+    let session = this.current;
+    if (session.expired) {
+      // Only a new request starts recovery. Replies and notifications for an
+      // expired session must never be delivered to its replacement.
+      if (!isMcpRequest(message)) return;
+      this.queuedRequests.add(message.id);
+      try {
+        session = await this.reconnect();
+      } catch {
+        if (this.queuedRequests.delete(message.id)) {
+          await this.sendRequestError(message.id, "Could not re-establish the remote MCP session. Retry the request.");
+        }
+        return;
+      }
+      if (!this.queuedRequests.delete(message.id) || closing) return;
+      if (session.expired) {
+        await this.sendRequestError(message.id, "Remote MCP session expired before the request was sent. Retry the request.");
+        return;
+      }
+    }
+
+    if (!this.initializeRequest && isInitializeMessage(message)) this.initializeRequest = message;
+    if (isMcpRequest(message)) session.pendingRequests.add(message.id);
+    if (isMcpResponse(message)) {
+      const upstreamId = session.serverRequests.get(message.id);
+      if (upstreamId === undefined) return;
+      session.serverRequests.delete(message.id);
+      message = { ...message, id: upstreamId };
+    }
+    if (message.method === "notifications/cancelled") {
+      session.pendingRequests.delete(message.params?.requestId);
+    }
+
+    try {
+      await session.transport.send(message);
+    } catch (error) {
+      // Session expiry already notified the affected stdio requests.
+      if (!session.expired) throw error;
+    }
+  }
+
+  receive(session, message) {
+    if (closing || session.expired) return;
+    if (session === this.replacement) {
+      if (isMcpResponse(message) && message.id === this.initializeRequest.id) {
+        session.initializeReply.resolve(message);
+      } else {
+        session.earlyMessages.push(message);
+      }
+      return;
+    }
+
+    if (isMcpResponse(message)) {
+      session.pendingRequests.delete(message.id);
+      if (!this.initializeResult && message.id === this.initializeRequest?.id && message.result) {
+        this.initializeResult = message.result;
+        captureProtocolVersion(session.transport, message);
+      }
+    } else if (isMcpRequest(message)) {
+      const id = this.localRequestId(session, message.id);
+      session.serverRequests.set(id, message.id);
+      message = { ...message, id };
+    } else if (message.method === "notifications/cancelled") {
+      const requestId = this.localRequestId(session, message.params?.requestId);
+      if (!session.serverRequests.delete(requestId)) return;
+      message = { ...message, params: { ...message.params, requestId } };
+    }
+    return this.sendToStdio(message);
+  }
+
+  localRequestId(session, upstreamId) {
+    // Keep late stdio responses distinct from IDs reused by a new upstream session.
+    return `mcp-bridge:${session.number}:${JSON.stringify(upstreamId)}`;
+  }
+
+  async sendRequestError(id, message) {
+    await this.sendToStdio({ jsonrpc: "2.0", id, error: { code: -32000, message } });
+  }
+
+  async sendToStdio(message) {
+    if (closing) return;
+    try {
+      await stdioTransport.send(message);
+    } catch (error) {
+      log("error", "failed to forward http->stdio", errorMetadata(error));
+      await requestShutdown(1, "forwarding failed: http->stdio");
+    }
+  }
+
+  reconnect() {
+    this.reconnection ??= this.openReplacement().finally(() => {
+      this.reconnection = undefined;
+    });
+    return this.reconnection;
+  }
+
+  async openReplacement() {
+    if (!this.initializeResult?.protocolVersion) throw new Error("No previous MCP initialization to reuse.");
+
+    log("info", "re-establishing remote MCP session");
+    const replacement = this.createSession();
+    replacement.initializeReply = deferredPromise();
+    replacement.recoveryFailure = deferredPromise();
+    replacement.earlyMessages = [];
+    this.replacement = replacement;
+    const timer = setTimeout(() => {
+      replacement.recoveryFailure.reject(new Error("Timed out re-establishing remote MCP session."));
+    }, this.recoveryTimeoutMs);
+
+    try {
+      await Promise.race([this.initializeReplacement(replacement), replacement.recoveryFailure.promise]);
+      if (closing || replacement.expired) throw new Error("Replacement MCP session closed during initialization.");
+      this.current = replacement;
+    } catch (error) {
+      replacement.expired = true;
+      replacement.initializeReply.resolve(undefined);
+      log("error", "could not re-establish remote MCP session", errorMetadata(error));
+      await replacement.transport.close();
+      throw error;
+    } finally {
+      clearTimeout(timer);
+      this.replacement = undefined;
+    }
+
+    log("info", "remote MCP session re-established");
+    for (const message of replacement.earlyMessages) this.receive(replacement, message);
+    delete replacement.earlyMessages;
+    delete replacement.initializeReply;
+    delete replacement.recoveryFailure;
+    return replacement;
+  }
+
+  async initializeReplacement(session) {
+    const { protocolVersion, capabilities } = this.initializeResult;
+    const initialize = {
+      ...this.initializeRequest,
+      params: { ...this.initializeRequest.params, protocolVersion }
+    };
+    await session.transport.start();
+    await session.transport.send(initialize);
+    const response = await session.initializeReply.promise;
+    if (response?.result?.protocolVersion !== protocolVersion ||
+        !isDeepStrictEqual(response.result.capabilities, capabilities)) {
+      throw new Error("Replacement MCP session returned a different protocol version or capabilities.");
+    }
+    captureProtocolVersion(session.transport, response);
+    await session.transport.send({ jsonrpc: "2.0", method: "notifications/initialized" });
+  }
+
+  async close() {
+    this.replacement?.recoveryFailure.reject(new Error("Bridge is shutting down."));
+    const { transport, expired } = this.current;
+    if (!expired) {
+      await Promise.race([transport.terminateSession(), delay(1500)]).catch((error) => {
+        log("error", "remote session termination failed", errorMetadata(error));
+      });
+    }
+    await transport.close();
+  }
 }
 
-async function forwardMessageAttempt(direction, targetTransport, message) {
-  if (closing) {
-    return;
-  }
+function isMcpRequest(message) {
+  return typeof message.method === "string" && message.id !== undefined;
+}
 
-  try {
-    await targetTransport.send(message);
-  } catch (error) {
-    log("error", `failed to forward ${direction}`, errorMetadata(error));
-    await requestShutdown(1, `forwarding failed: ${direction}`);
-  }
+function isMcpResponse(message) {
+  return message.method === undefined && message.id !== undefined;
 }
 
 async function completeOAuthAuthorization({ config, provider, finishAuthorization, startAuthorization }) {
@@ -2099,19 +2310,10 @@ async function closeTransports() {
     log("error", "failed to close OAuth authorization", errorMetadata(error));
   });
 
-  if (remoteTransport?.terminateSession) {
-    await Promise.race([
-      remoteTransport.terminateSession(),
-      delay(1500)
-    ]).catch((error) => {
-      log("error", "remote session termination failed", errorMetadata(error));
-    });
-  }
-
   const closeOperations = [];
 
-  if (remoteTransport) {
-    closeOperations.push(remoteTransport.close());
+  if (remoteSession) {
+    closeOperations.push(remoteSession.close());
   }
   if (stdioTransport) {
     closeOperations.push(stdioTransport.close());
